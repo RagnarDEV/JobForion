@@ -8,6 +8,54 @@ import { BASE_URL } from '../config/constants.js';
 
 export const ASSET_PATHS = ['/favicon.svg', '/favicon.ico', '/favicon-32.png', '/favicon-16.png', '/apple-touch-icon.png', '/icon-512.png', '/manifest.json', '/robots.txt'];
 
+// robots.txt — built from a list so every rule can carry its reason.
+//
+// CRAWL-BUDGET GUARD: the listing pages accept filter / sort / pagination query
+// parameters, and every internal link carrying one is a new URL to a crawler
+// (an effectively unbounded URL space, each variant a separate D1 render).
+// The rules below keep compliant crawlers on the clean, canonical URLs — the
+// job pages and directory pages that are listed in the sitemaps. They are
+// deliberately prefix rules per section, NOT a blanket `Disallow: /*?`:
+// company logos are served as /logo/<slug>.png?domain=... and must stay
+// fetchable so pages render completely for the crawler.
+// (Any query URL that is still fetched gets `X-Robots-Tag: noindex, follow`
+// from app/crawl-policy.js.)
+export const ROBOTS_RULES = [
+  'User-agent: *',
+  'Allow: /',
+  'Disallow: /admin',
+  'Disallow: /api/',
+  'Disallow: /go/',
+  'Disallow: /search/',
+  'Disallow: /user/',
+  'Disallow: /company/',
+  'Disallow: /login',
+  'Disallow: /register',
+  'Disallow: /logout',
+  'Disallow: /forgot-password',
+  'Disallow: /reset-password',
+  'Disallow: /verify-email',
+  // filter / sort / pagination variants (crawl-budget guard, see above)
+  'Disallow: /?',
+  'Disallow: /jobs?',
+  'Disallow: /remote-jobs?',
+  'Disallow: /job/*?',
+  'Disallow: /companies?',
+  'Disallow: /companies/*?',
+  'Disallow: /countries/*?',
+  'Disallow: /skills/*?',
+  'Disallow: /categories/*?',
+  'Disallow: /blog?',
+];
+
+export function robotsTxt() {
+  // Sitemap URL is derived from BASE_URL (config/constants.js) — the
+  // single source of truth for the site's canonical domain — instead of
+  // being hardcoded here. If the domain ever changes again, this stays
+  // correct automatically with zero edits needed in this file.
+  return `${ROBOTS_RULES.join('\n')}\n\nSitemap: ${BASE_URL}/sitemap.xml`;
+}
+
 // ── R2-backed company logo/cover fallback (Company System, Stage 3) ──
 // company.router.js's /company/logo and /company/cover uploads link to
 // `${R2_PUBLIC_BASE_URL}/<key>` when that secret is configured (the
@@ -68,12 +116,7 @@ export function handleAssetsRoute(url, base) {
     return new Response(manifestJson(base), { headers: { "Content-Type": "application/manifest+json", "Cache-Control": "public, max-age=86400" } });
   }
   if (url.pathname === '/robots.txt') {
-    // Sitemap URL is derived from BASE_URL (config/constants.js) — the
-    // single source of truth for the site's canonical domain — instead of
-    // being hardcoded here. If the domain ever changes again, this stays
-    // correct automatically with zero edits needed in this file.
-    const robots = `User-agent: *\nAllow: /\nDisallow: /admin\nDisallow: /api/\nDisallow: /go/\nDisallow: /search/\nDisallow: /user/\nDisallow: /company/\nDisallow: /login\nDisallow: /register\nDisallow: /logout\nDisallow: /forgot-password\nDisallow: /reset-password\nDisallow: /verify-email\n\nSitemap: ${BASE_URL}/sitemap.xml`;
-    return new Response(robots, { headers: { "Content-Type": "text/plain", "Cache-Control": "public, max-age=86400" } });
+    return new Response(robotsTxt(), { headers: { "Content-Type": "text/plain", "Cache-Control": "public, max-age=86400" } });
   }
   return null;
 }

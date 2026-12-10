@@ -22,6 +22,7 @@ import { renderNotFoundPage } from './pages/public-content.js';
 import { verifyAdminCookie } from './auth/admin-auth.js';
 
 import { withSecurityHeaders } from './app/security-headers.js';
+import { applyCrawlPolicy } from './app/crawl-policy.js';
 import { renderFallbackErrorPage } from './app/fallback-error.js';
 import { runScheduled } from './app/cron.js';
 
@@ -49,6 +50,11 @@ const LOGO_PROXY_PREFIX = '/logo/';
 // prevents duplicate-content indexing if the old host is ever reachable
 // again. Add any other retired hostnames to this set as domains change.
 const RETIRED_HOSTS = new Set(['jobnova.manasa.workers.dev', 'jobnova.sryze.cc', 'jobforion.manasa.workers.dev']);
+
+// The "www." twin of the canonical host is never a second copy of the site:
+// every page's canonical/OG URL is built from the request origin, so serving
+// www as-is would publish a complete duplicate of every URL.
+const WWW_CANONICAL_HOST = `www.${new URL(BASE_URL).hostname}`;
 
 // Throttled (once per 5 min per isolate) so a persistent failure cannot itself
 // burn the D1 budget by logging on every request.
@@ -82,7 +88,7 @@ async function routeRequest(request, env, ctx, state) {
 
   // Retired domain? Redirect permanently before touching D1 or anything
   // else — this must work even if the database is having a bad day.
-  if (RETIRED_HOSTS.has(url.hostname)) {
+  if (RETIRED_HOSTS.has(url.hostname) || url.hostname === WWW_CANONICAL_HOST) {
     return Response.redirect(`${BASE_URL}${url.pathname}${url.search}`, 301);
   }
 
@@ -208,7 +214,9 @@ async function handleFetch(request, env, ctx) {
       String(response.headers.get('Content-Type') || '').includes('text/html')) {
     ctx.waitUntil(recordVisit(env, request, new URL(request.url), state.settings));
   }
-  return withSecurityHeaders(response, env);
+  // Crawl policy (query-string URLs are never indexable) is applied here, once,
+  // for every branch above — see app/crawl-policy.js.
+  return withSecurityHeaders(applyCrawlPolicy(request, response), env);
 }
 
 // Diagnostics for a crashed request: shown ONLY to a logged-in admin
@@ -254,7 +262,7 @@ export default {
       try {
         return withSecurityHeaders(renderFallbackErrorPage(await debugDiagnostic(request, env, e)), env);
       } catch (e2) {
-        return new Response('Service temporarily unavailable. Please try again shortly.', { status: 500 });
+        return new Response('Service temporarily unavailable. Please try again shortly.', { status: 503, headers: { 'Retry-After': '120', 'Cache-Control': 'no-store' } });
       }
     }
   },
