@@ -13,7 +13,7 @@
 //   /sitemap-jobs-<n>.xml     → jobs, auto-chunked at JOBS_PER_SITEMAP each
 //   /sitemap-companies.xml    → company directory pages
 //   /sitemap-skills.xml       → skill directory pages
-//   /sitemap-countries.xml    → country directory pages
+//   /sitemap-countries.xml    → country directory pages (real countries only)
 //
 // robots.txt and Google Search Console only ever need to reference the top
 // level /sitemap.xml — Google follows the <sitemap> entries automatically.
@@ -61,7 +61,7 @@ export async function getJobCount(env) {
   } catch (e) { return 0; }
 }
 
-// ── /sitemap.xml — the INDEX ──────────────────────────────────────────────────────
+// ── /sitemap.xml — the INDEX ──────────────────────────────────────────────
 // Lists every child sitemap file. Never lists page URLs directly — that's
 // what makes this infinitely scalable: adding more jobs just adds more
 // /sitemap-jobs-N.xml entries here, automatically, with zero code changes.
@@ -183,7 +183,6 @@ export async function buildCompaniesSitemapXml(env, base) {
 }
 
 // ── /sitemap-skills.xml ──────────────────────────────────────────────────────────────
-// (continued below)
 export async function buildSkillsSitemapXml(env, base) {
   const urls = [];
   try {
