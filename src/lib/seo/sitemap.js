@@ -13,7 +13,7 @@
 //   /sitemap-jobs-<n>.xml     → jobs, auto-chunked at JOBS_PER_SITEMAP each
 //   /sitemap-companies.xml    → company directory pages
 //   /sitemap-skills.xml       → skill directory pages
-//   /sitemap-countries.xml    → country directory pages
+//   /sitemap-countries.xml    → country directory pages (real countries only)
 //
 // robots.txt and Google Search Console only ever need to reference the top
 // level /sitemap.xml — Google follows the <sitemap> entries automatically.
@@ -22,6 +22,7 @@
 import { getSiteStats } from '../platform/site-cache.js';
 import { cappedCount } from '../platform/job-window.js';
 import { listCompanies, listSkills, listCountries, MIN_JOBS_FOR_INDEXING } from '../directory/entities.js';
+import { isKnownCountry } from '../directory/country-flags.js';
 import { getPages } from '../content/pages-cms.js';
 import { getPosts } from '../content/blog-cms.js';
 import { listPublicCompanies } from '../companies/companies.js';
@@ -60,7 +61,7 @@ export async function getJobCount(env) {
   } catch (e) { return 0; }
 }
 
-// ── /sitemap.xml — the INDEX ──────────────────────────────────────
+// ── /sitemap.xml — the INDEX ──────────────────────────────────────────────
 // Lists every child sitemap file. Never lists page URLs directly — that's
 // what makes this infinitely scalable: adding more jobs just adds more
 // /sitemap-jobs-N.xml entries here, automatically, with zero code changes.
@@ -146,7 +147,7 @@ export async function buildJobsSitemapXml(env, base, page) {
   return urlsetXml(urls);
 }
 
-// ── /sitemap-companies.xml ──────────────────────────────────────────
+// ── /sitemap-companies.xml ──────────────────────────────────────────────────────────
 // THIN CONTENT: companies with < MIN_JOBS_FOR_INDEXING jobs are excluded
 // here entirely — their pages are also noindexed (see
 // pages/seo-pages.js), so submitting them to Google would just spend
@@ -181,7 +182,7 @@ export async function buildCompaniesSitemapXml(env, base) {
   return urlsetXml(urls);
 }
 
-// ── /sitemap-skills.xml ──────────────────────────────────────────────
+// ── /sitemap-skills.xml ──────────────────────────────────────────────────────────────
 export async function buildSkillsSitemapXml(env, base) {
   const urls = [];
   try {
@@ -194,13 +195,19 @@ export async function buildSkillsSitemapXml(env, base) {
   return urlsetXml(urls);
 }
 
-// ── /sitemap-countries.xml ───────────────────────────────────────────
+// ── /sitemap-countries.xml ───────────────────────────────────────────────────────────
+// Only REAL countries are submitted. The directory derives its entries from the
+// free-text jobs.location column, so it also contains non-countries such as
+// "Hybrid", "HQ" or "Remote - TX". Those pages are noindexed (pages/seo/countries.js)
+// and must not be submitted either — submitting pages we noindex is a quality
+// signal against the whole sitemap.
 export async function buildCountriesSitemapXml(env, base) {
   const urls = [];
   try {
     const countries = await listCountries(env, { limit: 1000 });
     for (const c of countries) {
       if (c.count < MIN_JOBS_FOR_INDEXING) continue;
+      if (!isKnownCountry(c.name)) continue;
       urls.push(urlTag(`${base}/countries/${c.slug}`, { changefreq: 'weekly', priority: '0.5' }));
     }
   } catch (e) {}

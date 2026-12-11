@@ -3,7 +3,7 @@
 
 import { baseLayout } from '../../layout/base-layout.js';
 import { listCountries, findCountryBySlug, jobsByRegion, countJobsByRegion, escapeHtml, MIN_JOBS_FOR_INDEXING } from '../../lib/directory/entities.js';
-import { countryFlag } from '../../lib/directory/country-flags.js';
+import { countryFlag, isKnownCountry } from '../../lib/directory/country-flags.js';
 import { collectionPageSchema, itemListSchema, ldJsonTag } from '../../lib/seo/jsonld.js';
 import { buildBreadcrumb } from '../../lib/seo/breadcrumbs.js';
 import { truncateDescription } from '../../lib/seo/meta.js';
@@ -17,9 +17,19 @@ import { iconInbox } from '../../assets/icons.js';
 // splitLocation() in lib/directory/entities.js) — no new table, no schema migration.
 // Every country name is prefixed with a flag emoji via countryFlag()
 // (lib/directory/country-flags.js), both in the directory grid and the detail heading.
+//
+// The location column is free text, so the derived list also contains entries that are
+// NOT countries ("Hybrid", "HQ", "Remote - TX", city names). Only real countries are
+// linked from the directory and allowed into the index; the others stay reachable by
+// URL but are noindex (see `robots` below) and are not in sitemap-countries.xml.
+const MIN_REAL_COUNTRIES_FOR_FILTER = 5;
+
 export async function renderCountriesIndex(env, base, user = null) {
   const { settings, categoryBundle, footerPages, menuPages, navButtons } = await loadPageContext(env);
-  const countries = await listCountries(env, { limit: 200 });
+  const allEntries = await listCountries(env, { limit: 200 });
+  // Fall back to the unfiltered list on a brand-new catalogue so the page is never empty.
+  const realCountries = allEntries.filter(country => isKnownCountry(country.name));
+  const countries = realCountries.length >= MIN_REAL_COUNTRIES_FOR_FILTER ? realCountries : allEntries;
   const { html: bc, jsonLd: bcSchema } = buildBreadcrumb(base, [{ name: 'Countries', path: '/countries' }]);
   const cards = countries.map(country => publicCard({ href: `/countries/${encodeURIComponent(country.slug)}`, icon: countryFlag(country.name), title: country.name, description: 'Explore active remote opportunities in this location.', meta: 'Open roles', count: country.count })).join('');
   const content = `<div class="page public-page">${PUBLIC_PAGE_CSS}${publicPageHeader({ breadcrumb: bc, eyebrow: 'BROWSE LOCATIONS', title: 'Discover remote jobs around the world', description: `${countries.length} countries and regions represented by active listings in the current JobForion data.` })}<section class="public-card-grid" aria-label="Countries and regions">${cards || `<div class="empty"><div class="e-icon">${iconInbox({ size: 44 })}</div><h3>No locations available</h3><p>Locations will appear after the next job sync.</p></div>`}</section></div>`;
@@ -49,6 +59,7 @@ export async function renderCountryDetail(env, base, slug, user = null, filters 
   const content = `<div class="page public-page">${PUBLIC_PAGE_CSS}${publicPageHeader({ breadcrumb: bc, eyebrow: 'LOCATION JOBS', title: `${flag} Remote jobs in ${country.name}`, description: `${total.toLocaleString()} active opportunities located in or hiring from this region.` })}<div class="public-callout"><div><h2>Refine by more signals</h2><p>Use the shared Jobs search to combine this location with role, salary, employment, and remote filters.</p></div><a class="public-primary-link" href="/jobs?country=${encodeURIComponent(country.name)}">Open job filters </a></div><section class="public-section" aria-labelledby="location-open-jobs"><div class="public-section-heading"><div><h2 id="location-open-jobs">Latest roles in ${safeName}</h2><p>${total.toLocaleString()} active listing${total === 1 ? '' : 's'} from the current backend.</p></div></div>${jobsHtml}${pagination}</section></div>`;
   const desc = truncateDescription(`Browse ${total} remote jobs in ${country.name} on ${settings.site_name}. Filter the full directory by role, salary, and employment type.`);
   const schema = ldJsonTag(itemListSchema(jobs.slice(0, 20).map(j => ({ url: `${base}/job/${j.id}` }))));
-  const robots = total >= MIN_JOBS_FOR_INDEXING && page === 1 ? 'index, follow' : 'noindex, follow';
+  // Indexable only when it is a REAL country with enough jobs, on page 1 (see the note above).
+  const robots = isKnownCountry(country.name) && total >= MIN_JOBS_FOR_INDEXING && page === 1 ? 'index, follow' : 'noindex, follow';
   return baseLayout(`Remote Jobs in ${country.name} — ${settings.site_name}`, desc, `${base}/countries/${slug}`, '', content, schema + bcSchema, robots, settings, categoryBundle, footerPages, menuPages, navButtons, user);
 }
