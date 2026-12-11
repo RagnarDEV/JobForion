@@ -13,6 +13,13 @@
 // it is deliberately 100% self-contained: no imports, no D1 reads, no
 // template composition from other modules. It must be structurally
 // incapable of throwing itself.
+//
+// STATUS: 503 + Retry-After (not 500). Every failure that lands here is, from a
+// crawler's point of view, a TEMPORARY condition (D1 daily quota exhausted, a
+// migration in flight, a transient binding error). 503 + Retry-After is the
+// documented signal for "come back later": search engines back off and retry
+// instead of treating the URL as permanently broken. The page stays noindex
+// and no-store so it can never be cached or indexed.
 export function renderFallbackErrorPage(diagnostic) {
   const diagBlock = diagnostic
     ? `<pre dir="ltr" style="text-align:left;background:#0B1220;color:#9AA6C4;font-size:11px;line-height:1.6;padding:14px;border-radius:10px;margin-top:18px;overflow:auto;max-height:340px;white-space:pre-wrap;word-break:break-word">${diagnostic.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;')}</pre>`
@@ -39,6 +46,6 @@ a:hover{background:#1d4fd6}
 ${diagBlock}
 </div>
 </body></html>`,
-    { status: 500, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' } }
+    { status: 503, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '120' } }
   );
 }

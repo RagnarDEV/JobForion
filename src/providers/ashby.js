@@ -2,6 +2,8 @@
 // Provider: Ashby job board — public per-company API, no auth key.
 // The "api_key" field for this provider holds the job board name used in
 // jobs.ashbyhq.com/<name>.
+import { normalizeEmploymentType } from '../lib/jobs/employment-type.js';
+
 export const id = 'ashby';
 export const needsKey = true;
 export const keyFormatHint = 'job board name';
@@ -32,7 +34,8 @@ function map(job, boardName) {
     remote_type: job.isRemote ? 'fully_remote' : '',
     skills: [],
     seniority: '',
-    employment_type: (job.employmentType || '').toLowerCase(),
+    // Ashby sends "FullTime" / "PartTime" / "Intern" / "Contract" / "Temporary".
+    employment_type: normalizeEmploymentType(job.employmentType),
     job_handle: job.id || '',
     source: 'ashby',
   };
