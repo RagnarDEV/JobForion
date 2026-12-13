@@ -28,6 +28,7 @@ import { runScheduled } from './app/cron.js';
 
 import { handleAssetsRoute, handleR2AssetRoute, ASSET_PATHS } from './routes/assets.router.js';
 import { handleLogoProxyRoute } from './lib/companies/logo-proxy.js';
+import { handleFlagProxyRoute, FLAG_PROXY_PREFIX } from './lib/directory/flag-proxy.js';
 import { handleFeedRoute } from './routes/feed.router.js';
 import { handleAdminRoute } from './routes/admin.router.js';
 import { handleAuthRoute } from './routes/auth.router.js';
@@ -117,6 +118,11 @@ async function routeRequest(request, env, ctx, state) {
     const logoResponse = await handleLogoProxyRoute(url, ctx);
     if (logoResponse) return logoResponse;
   }
+
+  // ── country flag images (see lib/directory/flag-proxy.js) — same pattern as the logo
+  // proxy: no D1, no auth, edge-cached. It always answers (404 for an invalid flag), so a
+  // bad /flags/ URL never falls through to the database-backed routers. ──
+  if (url.pathname.startsWith(FLAG_PROXY_PREFIX)) return handleFlagProxyRoute(url, ctx);
 
   // A cached anonymous homepage can be served without touching D1. This is
   // intentionally checked before schema bootstrap so a D1 quota incident

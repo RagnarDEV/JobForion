@@ -16,6 +16,7 @@ import { getCategoryData } from '../lib/content/categories.js';
 import { getSessionUser, isAnonymousRequest } from '../lib/accounts/session.js';
 import { normalizedCacheKey, readEdgeCache, writeEdgeCache, CACHE_PRESETS } from '../lib/platform/cache.js';
 import { renderPricingPage } from '../pages/pricing.js';
+import { formatLocationDisplay } from '../lib/directory/country-data.js';
 
 import { iconClock, iconSearch } from '../assets/icons.js';
 const HOMEPAGE_CACHE_TTL_SECONDS = 60;
@@ -159,7 +160,9 @@ export async function handlePagesRoute(url, request, env, base, ctx = null) {
     // message for both cases, so it's reused as-is rather than adding a
     // second near-identical page for "exists but not active".
     if (!results.length || results[0].status !== 'active') return renderJobGonePage(env, base, jobMatch[1]);
-    const job = results[0];
+    // The location is shown (and published as JobPosting structured data) in its consistent,
+    // fully-qualified form — the same label the job cards use (lib/directory/country-data.js).
+    const job = { ...results[0], location: formatLocationDisplay(results[0].location) };
     // NOTE: the old jobdatalake-specific description backfill (a second
     // fetch to api.jobdatalake.com by job_handle) was removed along with
     // that provider. Every current provider (Greenhouse, Lever, Ashby,
