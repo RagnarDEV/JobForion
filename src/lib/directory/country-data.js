@@ -295,7 +295,7 @@ for (const line of COUNTRY_TABLE.split('\n')) {
   const text = line.trim();
   if (!text) continue;
   const [iso, name, aliasText = ''] = text.split('|');
-  const entry = { iso, name, aliases: aliasText ? aliasText.split(';').map(a => a.trim()).filter(Boolean) : [] };
+  const entry = { iso, name, aliases: aliasText ? aliasText.split(';').map(alias => alias.trim()).filter(Boolean) : [] };
   COUNTRY_LIST.push(entry);
   COUNTRY_BY_ISO.set(iso, entry);
   for (const label of [name, ...entry.aliases]) {
@@ -330,8 +330,8 @@ const CA_CODES_USABLE = new Set(['ON', 'BC', 'QC', 'AB', 'MB', 'NB', 'NS', 'NU',
 
 // Australian states ("Victoria" omitted: it is far more often a city; "WA"/"SA"/"NT" omitted: ambiguous).
 const AU_STATE_NAMES = ['New South Wales', 'Queensland', 'South Australia', 'Western Australia', 'Tasmania', 'Australian Capital Territory', 'Northern Territory'];
-const AU_KEYS = new Set([...AU_STATE_NAMES.map(normalizeKey), 'nsw', 'qld', 'tas', 'act', 'vic']);
 const AU_CODES = ['NSW', 'QLD', 'TAS', 'ACT', 'VIC'];
+const AU_KEYS = new Set([...AU_STATE_NAMES.map(normalizeKey), ...AU_CODES.map(code => code.toLowerCase())]);
 
 const UK_NATION_NAMES = ['England', 'Scotland', 'Wales', 'Northern Ireland'];
 const UK_NATION_KEYS = new Set(UK_NATION_NAMES.map(normalizeKey));
@@ -472,6 +472,16 @@ export function matchSegment(segment, { lowerIso = false } = {}) {
   return iso ? hit(iso, 'country') : null;
 }
 
+// "Berlin, DE": DE is also Delaware, but when the city belongs to the country whose ISO code
+// the fragment IS, the city wins ("Bogota, CO" is Colombia). "London, ON" stays Ontario.
+function reconcileWithCity(match, fragment, parts) {
+  if (!match || match.via !== 'subdivision' || parts.length < 2) return match;
+  const code = String(fragment).replace(/[.\s]/g, '').toUpperCase();
+  if (!/^[A-Z]{2}$/.test(code)) return match;
+  const cityIso = CITY_INDEX.get(normalizeKey(parts[0]));
+  return cityIso && cityIso === code && COUNTRY_BY_ISO.has(cityIso) ? hit(cityIso, 'iso') : match;
+}
+
 // ── Which country is this job in? ────────────────────────────────────────────────────────────────
 // Words that describe HOW the job is worked, not WHERE.
 const NOISE_RE = /\b(?:remote|hybrid|on-?site|in-?office|hq|headquarters?|offices?|based|only|nationwide|anywhere|flexible|wfh)\b/gi;
@@ -501,7 +511,7 @@ function computeCountry(raw) {
     if (cleaned && cleaned !== part) candidates.push(cleaned);
     for (const candidate of candidates) {
       const match = matchSegment(candidate, { lowerIso: lowerIsoAllowed && isLast });
-      if (match) return match;
+      if (match) return reconcileWithCity(match, candidate, parts);
     }
     const pieces = splitPieces(part);
     if (pieces.length > 1) {
@@ -563,7 +573,7 @@ export function formatLocationDisplay(raw) {
   if (!parts.length) return '';
 
   const lastIndex = parts.length - 1;
-  const match = matchSegment(parts[lastIndex], { lowerIso: hasUpper });
+  const match = reconcileWithCity(matchSegment(parts[lastIndex], { lowerIso: hasUpper }), parts[lastIndex], parts);
   if (match) {
     if (match.via === 'country' || match.via === 'iso') parts[lastIndex] = match.name;
     else if (parts[lastIndex].toLowerCase() !== match.name.toLowerCase()) parts.push(match.name);
@@ -591,13 +601,13 @@ function sqlLiteral(token) {
 // (GLOB) so "Berlin, de" is Germany while "Dover, DE" stays Delaware.
 const AMBIGUOUS_ISO2 = new Set([...US_STATE_CODES, ...CA_CODES_USABLE]);
 
-// A parenthesis-free SQL condition on `location` that is true for every job whose location
-// ends with (or equals) any spelling of the given countries — the country name, its aliases,
-// its ISO code and the states/provinces that imply it. Tokens come from this file's static
-// tables (validated + quote-escaped), never from a request, so it is safe to inline: no bound
+// A SQL condition on `location` that is true for every job whose location ends with (or
+// equals) any spelling of the given countries — the country name, its aliases, its ISO code
+// and the states/provinces that imply it. Tokens come from this file's static tables
+// (validated + quote-escaped), never from a request, so it is safe to inline: no bound
 // parameters are used, which keeps D1's 100-parameter ceiling out of the picture even for the
 // United States (about 160 spellings). Names this file does not know fall back to the old
-// exact / trailing-segment match.
+// exact / trailing-segment match. Wrap the result in parentheses when AND-ing it.
 export function countryLocationSql(names) {
   const list = (Array.isArray(names) ? names : [names]).map(name => String(name ?? '').trim()).filter(Boolean);
   if (!list.length) return '1 = 0';
@@ -608,31 +618,30 @@ export function countryLocationSql(names) {
     const literal = sqlLiteral(token);
     if (literal) push(`L:${literal.toLowerCase()}`, `(location LIKE '${literal}' OR location LIKE '%, ${literal}')`);
   };
-  const addGlob = (token, caseSensitive) => {
+  const addGlob = token => {
     const literal = sqlLiteral(token);
-    if (literal) push(`G:${literal}`, `location GLOB '*, ${caseSensitive}'`.replace(caseSensitive, literal));
+    if (literal) push(`G:${literal}`, `location GLOB '*, ${literal}'`);
   };
 
   for (const name of list) {
     const country = lookupCountry(name);
     if (!country) { addLike(name); continue; }
     const entry = COUNTRY_BY_ISO.get(country.iso);
-    const labels = [entry.name, ...entry.aliases];
-    for (const label of labels) {
+    for (const label of [entry.name, ...entry.aliases]) {
       // "Georgia" the country must not swallow Georgia the US state.
-      if (country.iso !== 'US' && US_STATE_NAME_KEYS.has(normalizeKey(label))) continue;
+      if (entry.iso !== 'US' && US_STATE_NAME_KEYS.has(normalizeKey(label))) continue;
       addLike(label);
     }
-    if (AMBIGUOUS_ISO2.has(entry.iso)) addGlob(entry.iso.toLowerCase(), 'x');
+    if (AMBIGUOUS_ISO2.has(entry.iso)) addGlob(entry.iso.toLowerCase());
     else addLike(entry.iso);
     if (entry.iso === 'US') {
-      for (const code of US_STATE_CODES) addGlob(code, 'x');
+      for (const code of US_STATE_CODES) addGlob(code);
       for (const state of Object.values(US_STATES)) addLike(state);
     } else if (entry.iso === 'CA') {
-      for (const code of CA_CODES_USABLE) addGlob(code, 'x');
+      for (const code of CA_CODES_USABLE) addGlob(code);
       for (const province of CA_PROVINCE_NAMES) addLike(province);
     } else if (entry.iso === 'AU') {
-      for (const code of AU_CODES) addGlob(code, 'x');
+      for (const code of AU_CODES) addGlob(code);
       for (const state of AU_STATE_NAMES) addLike(state);
     } else if (entry.iso === 'GB') {
       for (const nation of UK_NATION_NAMES) addLike(nation);
