@@ -15,11 +15,13 @@
 // ONE row. Refresh cost is ~ (active jobs) rows, a few times a day.
 //
 // Rows:  stats · dir:companies · dir:skills · dir:locations · dir:remote_companies
+//        · dir:countries · dir:country_jobs
 //        · salary:bands · cat:counts · admin:status · admin:sources · admin:tiers · admin:source_types
 // ════════════════════════════════════════════════════════════════
 
 import { PUBLIC_JOB_STATUS_SQL, JOBS_PER_SITEMAP } from '../../config/constants.js';
 import { getCategories } from '../content/categories.js';
+import { extractCountry } from '../directory/country-data.js';
 
 const MEMO_MS = 5 * 60 * 1000;
 const memo = new Map(); // key -> { at, value }
@@ -116,6 +118,8 @@ const SCAN_MAX_PAGES = 40; // hard ceiling: 160k jobs
 // pagination past this falls back to the bounded live query (jobsBySkill).
 const SKILL_ID_CAP = 60;
 const TRACKED_SKILL_IDS = 1500; // distinct skill names that get a cached id-list
+// A country page paginates over at most 200 jobs (pages/seo/countries.js): ten pages of 20.
+const COUNTRY_ID_CAP = 200;
 
 // Single keyset-paginated pass over the ACTIVE jobs → every aggregate at once.
 export async function refreshSiteCache(env) {
@@ -138,6 +142,13 @@ export async function refreshSiteCache(env) {
   // cheap on EVERY hit, not just repeat hits within the cache TTL.
   const skillJobIds = new Map();    // name -> number[] (capped at SKILL_ID_CAP)
   const locationCounts = new Map(); // raw location -> count
+  // COUNTRIES: the same idea. Every active job is mapped to a country with the shared
+  // extractCountry() (lib/directory/country-data.js), so the directory counts, the country
+  // page listings and the sitemap all derive from ONE definition. Memoised per distinct raw
+  // location string (a few thousand) rather than per job.
+  const countryCounts = new Map();   // country name -> { name, iso, count }
+  const countryJobIds = new Map();   // country name -> number[] newest-first (capped at COUNTRY_ID_CAP)
+  const countryOfLocation = new Map(); // raw location -> { name, iso } | null
   const catCounts = Object.fromEntries(catKeys.map(k => [k, 0]));
   const salaryAgg = Object.fromEntries(catKeys.map(k => [k, { mins: [], maxs: [] }]));
 
@@ -164,7 +175,19 @@ export async function refreshSiteCache(env) {
         const e = companyCounts.get(lk) || { name: co, count: 0 }; e.count++; companyCounts.set(lk, e);
         if (j.remote_type === 'fully_remote') { const r = remoteCompanies.get(co) || 0; remoteCompanies.set(co, r + 1); }
       }
-      if (j.location) locationCounts.set(j.location, (locationCounts.get(j.location) || 0) + 1);
+      if (j.location) {
+        locationCounts.set(j.location, (locationCounts.get(j.location) || 0) + 1);
+        let country = countryOfLocation.get(j.location);
+        if (country === undefined) { country = extractCountry(j.location); countryOfLocation.set(j.location, country); }
+        if (country) {
+          const entry = countryCounts.get(country.name) || { name: country.name, iso: country.iso, count: 0 };
+          entry.count++;
+          countryCounts.set(country.name, entry);
+          const ids = countryJobIds.get(country.name);
+          if (ids) { if (ids.length < COUNTRY_ID_CAP) ids.push(j.id); }
+          else countryJobIds.set(country.name, [j.id]);
+        }
+      }
       if (j.skills && j.skills !== '[]') {
         try {
           for (const skillName of JSON.parse(j.skills)) {
@@ -257,6 +280,9 @@ export async function refreshSiteCache(env) {
         .map(([lower, meta]) => [meta.name, skillJobIds.get(meta.name) || []])
     )],
     ['dir:locations', locations],
+    // Exact job counts per real country, and the newest job ids for each (country pages).
+    ['dir:countries', top(countryCounts, 400).map(c => ({ name: c.name, iso: c.iso, count: c.count }))],
+    ['dir:country_jobs', Object.fromEntries(countryJobIds.entries())],
     ['dir:remote_companies', [...remoteCompanies.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([company, c]) => ({ company, c }))],
     ['salary:bands', bands],
     ['cat:counts', catCounts],
@@ -266,5 +292,5 @@ export async function refreshSiteCache(env) {
     ['admin:source_types', sourceTypeRows || []],
   ]);
   clearSiteCacheMemo();
-  return { totalActive: stats.totalActive, companies: stats.companies, skills: skillCounts.size, locations: locations.length };
+  return { totalActive: stats.totalActive, companies: stats.companies, skills: skillCounts.size, locations: locations.length, countries: countryCounts.size };
 }
