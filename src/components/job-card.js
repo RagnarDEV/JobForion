@@ -5,6 +5,7 @@
 
 import { CATEGORY_META, CATEGORY_ORDER, JOB_TYPE_META } from '../config/constants.js';
 import { escapeHtml } from '../lib/directory/entities.js';
+import { formatLocationDisplay } from '../lib/directory/country-data.js';
 import { iconSparkle, iconFlame, iconPin, iconMapPin, iconBadgeCheck, iconClock, iconGlobe, iconBuilding, iconBookmark } from '../assets/icons.js';
 import { DEFAULT_CARD_STYLES, buildCardStyleAttr, buildBadgeStyleAttr, jobTypeIconHtml } from '../lib/jobs/job-card-styles.js';
 import { logoProxyPath } from '../lib/companies/logo-proxy.js';
@@ -50,9 +51,12 @@ export function logoImgHtml(company, size = '64px', cls = 'job-logo', overrideUr
   return `<div class="${cls} monogram-logo" role="img" aria-label="${safeCompany}" style="width:${size};height:${size};display:flex;align-items:center;justify-content:center;font-size:${fs};font-weight:800;color:var(--brand);background:#fff">${escapeHtml(ini)}</div>`;
 }
 
+// Every job location on the site is rendered through here, and through
+// formatLocationDisplay() (lib/directory/country-data.js), so "Austin, TX", "austin, tx, us" and
+// "Austin, TX, USA" all read "Austin, TX, United States" — one consistent, professional label.
 export function jobLocationHtml(jobOrLocation, { compact = false, className = '' } = {}) {
   const location = typeof jobOrLocation === 'object' ? jobOrLocation?.location : jobOrLocation;
-  const value = String(location || '').trim();
+  const value = formatLocationDisplay(location);
   if (!value) return '';
   const compactStyle = compact ? ' style="font-size:12.5px;color:var(--ink3);max-width:180px;overflow:hidden;text-overflow:ellipsis"' : '';
   return `<span class="job-location job-location-v2${compact ? ' job-location-compact' : ''}${className ? ` ${escapeHtml(className)}` : ''}" title="Job location"${compactStyle}>${iconMapPin({ size: compact ? 10 : 11 })} ${escapeHtml(value)}</span>`;
@@ -287,6 +291,6 @@ export function jobCardSSR(job, idx, categoryMap = CATEGORY_META, categoryOrder 
   </article>`;
 }
 
-// ══════════════════════════════════════════════════════════════════
+// ════════════════════════════════════════════════════════════════════════
 // MAIN SPA (Remote.io-inspired: navy hero, pastel job cards, SSR)
-// ══════════════════════════════════════════════════════════════════
+// ════════════════════════════════════════════════════════════════════════
