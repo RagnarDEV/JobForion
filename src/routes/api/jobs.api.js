@@ -8,6 +8,7 @@ import { checkRateLimit } from '../../lib/platform/rate-limit.js';
 import { keywordCondition, normalizeSearchTerm } from '../../lib/platform/search-utils.js';
 import { PUBLIC_JOB_STATUS_SQL, JOB_LISTING_COLUMNS, JOB_SORT_OPTIONS } from '../../config/constants.js';
 import { resolveRawNames } from '../../lib/directory/directory-overrides.js';
+import { countryLocationSql, formatLocationDisplay } from '../../lib/directory/country-data.js';
 import { getSettings } from '../../lib/platform/settings.js';
 import { getVerifiedCompanyNameSet } from '../../lib/companies/companies.js';
 import { attachCompanyLogos } from '../../lib/companies/company-logos.js';
@@ -109,10 +110,11 @@ export async function handleJobsApi(url, request, env, ctx) {
     // falls back to 'relevance', never a raw column from the query string.
     const sortKeyRaw = url.searchParams.get("sort") || "relevance";
     const sortKey = JOB_SORT_OPTIONS[sortKeyRaw] ? sortKeyRaw : "relevance";
-    // Country filter — same matching heuristic as jobsByRegion() in
-    // lib/directory/entities.js: location is either an exact match ("Germany") or
-    // ends with ", <country>" ("Berlin, Germany"), since `location` is
-    // free text with no normalized country column.
+    // Country filter — matches EVERY spelling of the country, not just its name: `location` is
+    // free text with no normalized country column, so "Germany" must also match "Berlin,
+    // Germany", "Berlin, DE" and "Munich, de", and "United States" must match "Austin, TX"
+    // and "Remote, USA". lib/directory/country-data.js's countryLocationSql() builds that condition
+    // from the same tables the directory uses, so the filter and the /countries pages agree.
     const country = queryValue("country", 100);
     // Skill filter — matches the same jobs.skills JSON column that
     // jobsBySkill() (lib/directory/entities.js) parses via SQLite's json_each,
@@ -155,8 +157,9 @@ export async function handleJobsApi(url, request, env, ctx) {
       // this filter would silently return zero results after a rename.
       const rawCountryNames = await resolveRawNames(env, 'country', country);
       if (rawCountryNames.length) {
-        conditions.push('(' + rawCountryNames.map(() => '(location = ? OR location LIKE ?)').join(' OR ') + ')');
-        params.push(...rawCountryNames.flatMap(n => [n, `%, ${n}`]));
+        // The condition is built from static tables (no user text reaches the SQL), so it
+        // adds no bound parameters — important for D1's 100-parameter limit.
+        conditions.push('(' + countryLocationSql(rawCountryNames) + ')');
       } else {
         conditions.push('1 = 0'); // renamed-away/hidden country — no matches, not "ignore filter"
       }
@@ -196,7 +199,7 @@ export async function handleJobsApi(url, request, env, ctx) {
 
     // ROW-READ BUDGET (see lib/platform/site-cache.js): unfiltered and company-only
     // requests are index-driven (~limit rows); every other filter runs over the
-    // most recent API_FILTER_WINDOW active jobs so cost stays bounded at any scale.
+    // most recent API_FILTER_WINDOW active jobs so cost stays bounded at any table size.
     const API_FILTER_WINDOW = 2000;
     const unfiltered = conditions.length === 1;
     const onlyCompany = conditions.length === 2 && !!company;
@@ -229,7 +232,9 @@ export async function handleJobsApi(url, request, env, ctx) {
     }
     const hydratedJobs = await attachCompanyLogos(env, results || []);
     const hotJobs = await hydrateHotPay(env, hydratedJobs, settings);
-    const jobsWithVerified = hotJobs.map(j => ({ ...j, is_verified: verifiedCompanySet.has((j.company || '').toLowerCase()) }));
+    // `location` is returned already formatted ("Austin, TX" -> "Austin, TX, United States"):
+    // the cards the browser draws from this JSON then match the server-rendered ones exactly.
+    const jobsWithVerified = hotJobs.map(j => ({ ...j, location: formatLocationDisplay(j.location), is_verified: verifiedCompanySet.has((j.company || '').toLowerCase()) }));
     const totalCount = cr[0]?.total || 0;
     // Derive search/filter analytics from the same server-side query that
     // produced `totalCount`. The browser must not be trusted to report its
