@@ -5,19 +5,19 @@
 // new tables, no schema changes, fully backward compatible.
 //
 // NOTE on countries/cities: the `location` column is free text
-// (e.g. "Austin, TX", "Penang, Malaysia", "Remote"). There is no
-// reliable geo-data source in the current schema, so city/country
-// are derived with a best-effort heuristic (split on comma). This
-// is documented here explicitly: it will occasionally misclassify
-// a US state as a "country" segment. Acceptable for SEO directory
-// pages, but flagged for a future proper geo-normalization pass.
+// (e.g. "Austin, TX", "Penang, Malaysia", "Remote - TX", "San Francisco, CA, us").
+// What a location MEANS is decided in ONE place — lib/directory/country-data.js
+// (extractCountry) — so the directory, the country pages, the /jobs country
+// filter, the sitemap, the flags and the JSON-LD can never disagree. Text that
+// names no country ("Hybrid", "Remote", "EMEA") is simply not a country and is
+// left out of the countries directory.
 // ════════════════════════════════════════════════════════════════
 
 import { readSiteCache } from '../platform/site-cache.js';
 import { windowedJobs } from '../platform/job-window.js';
 import { JOB_MANUAL_PIN_SORT_SQL, PUBLIC_JOB_STATUS_SQL, PUBLIC_JOB_STATUS_NOINDEX_SQL, JOB_LISTING_COLUMNS } from '../../config/constants.js';
 import { getOverrides, applyDirectoryOverrides } from './directory-overrides.js';
-import { canonicalizeRegion } from './geo-data.js';
+import { extractCountry, matchSegment, lookupCountry, countryLocationSql } from './country-data.js';
 
 // ════════════════════════════════════════════════════════════════
 // THIN-CONTENT THRESHOLD — a directory detail page (company/skill/
@@ -103,7 +103,7 @@ export function slugify(str) {
 // sync / forms / admin routes); re-exported so existing imports keep working.
 export { safeExternalUrl, isSafeHttpUrl } from '../platform/safe-url.js';
 
-// ── Companies ──────────────────────────────────────────────────
+// ── Companies ───────────────────────────────────────────────────────────────────────────
 // PERFORMANCE: bounded to the most recent 8000 jobs rather than scanning the
 // entire (ever-growing) jobs table. An unbounded GROUP BY over the full
 // table gets slower every day as more jobs sync in, and this query runs on
@@ -151,23 +151,25 @@ export async function jobsByCompany(env, companyName, { limit = 100 } = {}) {
   } catch (e) { return []; }
 }
 
-// ── Countries / Cities (heuristic split on `location`) ──────────
-// DATA QUALITY: the trailing "region" segment now passes through
-// canonicalizeRegion() (lib/directory/geo-data.js) — this resolves the most common
-// unambiguous aliases automatically ("USA"/"US"/"U.S." → "United States",
-// a US state abbreviation like "TX" → "United States", etc.) BEFORE the
-// manual /admin/directory override system ever sees it, so admins have
-// far fewer near-duplicate entries to manually merge. Anything not
-// covered by the dictionary still falls through unchanged, exactly as
-// before this pass — the manual override system remains the final
-// authority for anything the dictionary doesn't catch.
+// ── Countries / Cities (derived from `location`) ─────────────────────────────────────────────
+// The country comes from extractCountry() (country-data.js): full ISO list, aliases, state /
+// province / UK-nation recognition, "Remote - TX" style separators, well-known cities.
+// The manual /admin/directory override system (lib/directory/directory-overrides.js) stays the
+// final authority for anything the dictionary gets wrong.
+const CITY_NOISE_RE = /^(?:remote|hybrid|on-?site|anywhere|worldwide|global|flexible)$/i;
+
 function splitLocation(location) {
-  if (!location || /remote/i.test(location.trim()) && !location.includes(',')) {
-    return { city: null, region: location && location.trim() ? location.trim() : 'Remote' };
+  const raw = String(location || '').trim();
+  if (!raw) return { city: null, region: null };
+  const country = extractCountry(raw);
+  const parts = raw.split(',').map(s => s.trim()).filter(Boolean);
+  let city = null;
+  if (parts.length >= 2 && !CITY_NOISE_RE.test(parts[0])) {
+    const asPlace = matchSegment(parts[0]);
+    // A leading state / province / ISO code ("TX, US") is not a city.
+    if (!asPlace || asPlace.via === 'country') city = parts[0];
   }
-  const parts = location.split(',').map(s => s.trim()).filter(Boolean);
-  if (parts.length >= 2) return { city: parts[0], region: canonicalizeRegion(parts[parts.length - 1]) };
-  return { city: null, region: canonicalizeRegion(parts[0]) || 'Remote' };
+  return { city, region: country ? country.name : null };
 }
 
 // Raw aggregation, BEFORE overrides are applied — exported so
@@ -194,6 +196,16 @@ async function loadLocationGroups(env) {
 
 export async function listCountriesRaw(env) {
   try {
+    // Preferred: the exact per-country counts precomputed over ALL active jobs by the cache
+    // refresh (lib/platform/site-cache.js, `dir:countries`) — the same extractCountry() the page
+    // lists below use, so the number on a country card always equals the number on its page.
+    const cached = await readSiteCache(env, 'dir:countries');
+    if (Array.isArray(cached) && cached.length) {
+      return cached
+        .filter(c => c && c.name)
+        .map(c => ({ name: c.name, slug: slugify(c.name), count: Number(c.count || 0) }))
+        .sort((a, b) => b.count - a.count);
+    }
     const results = await loadLocationGroups(env);
     const map = new Map();
     for (const row of results || []) {
@@ -217,7 +229,24 @@ export async function listCountries(env, { limit = 300 } = {}) {
 
 export async function findCountryBySlug(env, slug) {
   const countries = await listCountries(env, { limit: 2000 });
-  return countries.find(c => c.slug === slug) || null;
+  const exact = countries.find(c => c.slug === slug);
+  if (exact) return exact;
+  // Legacy and alias URLs ("/countries/us", "/countries/uk", "/countries/usa") resolve to the
+  // canonical country; the page then declares the canonical slug as its canonical URL.
+  const canonical = lookupCountry(String(slug || '').replace(/-/g, ' '));
+  return canonical ? (countries.find(c => c.slug === slugify(canonical.name)) || null) : null;
+}
+
+// Precomputed newest-first job ids per country (`dir:country_jobs`). Null when the cache is
+// cold or the country is not tracked — callers then use the live SQL below.
+async function cachedCountryJobIds(env, names) {
+  try {
+    const byCountry = await readSiteCache(env, 'dir:country_jobs');
+    if (!byCountry || typeof byCountry !== 'object') return null;
+    const ids = [...new Set(names.flatMap(n => (Array.isArray(byCountry[n]) ? byCountry[n] : [])))]
+      .map(Number).filter(Number.isInteger).sort((a, b) => b - a);
+    return ids.length ? ids : null;
+  } catch (e) { return null; }
 }
 
 export async function jobsByRegion(env, regionNames, { limit = 100, offset = 0 } = {}) {
@@ -227,12 +256,26 @@ export async function jobsByRegion(env, regionNames, { limit = 100, offset = 0 }
   // still matches the original, un-renamed text stored in jobs.location).
   const names = (Array.isArray(regionNames) ? regionNames : [regionNames]).filter(Boolean);
   if (!names.length) return [];
+  // Exact: the id-list the cache refresh built with the SAME extractCountry() the directory
+  // counts use, so the jobs listed are exactly the jobs counted ("Austin, TX" is a United
+  // States job; a bare suffix match on "United States" would miss it).
   try {
-    const conditions = names.map(() => '(location = ? OR location LIKE ?)').join(' OR ');
-    const binds = names.flatMap(n => [n, `%, ${n}`]);
+    const ids = await cachedCountryJobIds(env, names);
+    if (ids) {
+      const page = ids.slice(offset, offset + Math.min(limit, 100));
+      if (page.length) {
+        const placeholders = page.map(() => '?').join(',');
+        const { results } = await env.DB.prepare(
+          `SELECT ${JOB_LISTING_COLUMNS} FROM jobs WHERE id IN (${placeholders}) AND ${PUBLIC_JOB_STATUS_SQL} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL}`
+        ).bind(...page).all();
+        return results || [];
+      }
+    }
+  } catch (e) { /* fall through to the live query */ }
+  try {
     const { results } = await env.DB.prepare(
-      `SELECT ${JOB_LISTING_COLUMNS} FROM ${windowedJobs()} WHERE (${conditions}) ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ? OFFSET ?`
-    ).bind(...binds, limit, offset).all();
+      `SELECT ${JOB_LISTING_COLUMNS} FROM ${windowedJobs()} WHERE (${countryLocationSql(names)}) ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ? OFFSET ?`
+    ).bind(limit, offset).all();
     return results || [];
   } catch (e) { return []; }
 }
@@ -241,17 +284,23 @@ export async function countJobsByRegion(env, regionNames) {
   const names = (Array.isArray(regionNames) ? regionNames : [regionNames]).filter(Boolean);
   if (!names.length) return 0;
   try {
-    // ROW-READ BUDGET: exact count from the precomputed location groups (0 D1 rows);
-    // bounded window count only until the first cache refresh has run.
-    const cached = await readSiteCache(env, 'dir:locations');
-    if (cached) {
-      let sum = 0;
-      for (const g of cached) if (names.some(n => g.location === n || String(g.location).endsWith(`, ${n}`))) sum += Number(g.c || 0);
-      return sum;
+    // ROW-READ BUDGET: exact counts come from precomputed rows (0 D1 rows scanned).
+    const countries = await readSiteCache(env, 'dir:countries');
+    if (Array.isArray(countries)) {
+      const wanted = new Set(names);
+      const matched = countries.filter(c => c && wanted.has(c.name));
+      if (matched.length) return matched.reduce((sum, c) => sum + Number(c.count || 0), 0);
     }
-    const conditions = names.map(() => '(location = ? OR location LIKE ?)').join(' OR ');
-    const binds = names.flatMap(n => [n, `%, ${n}`]);
-    const { results } = await env.DB.prepare(`SELECT COUNT(*) AS c FROM ${windowedJobs()} WHERE (${conditions})`).bind(...binds).all();
+    const groups = await readSiteCache(env, 'dir:locations');
+    if (groups) {
+      let sum = 0;
+      for (const g of groups) {
+        const country = extractCountry(g.location);
+        if (country && names.includes(country.name)) sum += Number(g.c || 0);
+      }
+      if (sum) return sum;
+    }
+    const { results } = await env.DB.prepare(`SELECT COUNT(*) AS c FROM ${windowedJobs()} WHERE (${countryLocationSql(names)})`).all();
     return Number(results?.[0]?.c || 0);
   } catch (e) { return 0; }
 }
