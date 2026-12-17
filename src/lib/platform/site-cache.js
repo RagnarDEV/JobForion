@@ -15,13 +15,20 @@
 // ONE row. Refresh cost is ~ (active jobs) rows, a few times a day.
 //
 // Rows:  stats · dir:companies · dir:skills · dir:locations · dir:remote_companies
-//        · dir:countries · dir:country_jobs
+//        · dir:countries · dir:country_jobs · dir:dup_groups
 //        · salary:bands · cat:counts · admin:status · admin:sources · admin:tiers · admin:source_types
+//
+// LOCATION VARIANTS: the pass first reads every active job, then finds the groups of "same role, one
+// posting per state / city" (lib/jobs/duplicate-groups.js). Every aggregate below is computed WITHOUT the
+// hidden (non-primary) variants, so counts, directories and country lists match what visitors can see.
+// `stats.totalActive` still counts every active job (the sitemap chunking and its id bounds are built
+// from it); `stats.visibleActive` is the number shown to visitors.
 // ════════════════════════════════════════════════════════════════
 
 import { PUBLIC_JOB_STATUS_SQL, JOBS_PER_SITEMAP } from '../../config/constants.js';
 import { getCategories } from '../content/categories.js';
 import { extractCountry } from '../directory/country-data.js';
+import { computeDuplicateGroups } from '../jobs/duplicate-groups.js';
 
 const MEMO_MS = 5 * 60 * 1000;
 const memo = new Map(); // key -> { at, value }
@@ -127,7 +134,7 @@ export async function refreshSiteCache(env) {
   const catKeys = (categories || []).filter(c => c && c.key).map(c => String(c.key).toLowerCase());
   const t1 = isoDaysAgo(1), t7 = isoDaysAgo(7), t30 = isoDaysAgo(30);
 
-  const stats = { totalActive: 0, companies: 0, remote: 0, newDay: 0, newWeek: 0, newMonth: 0, withSalary: 0, sitemapBounds: [], refreshedAt: new Date().toISOString() };
+  const stats = { totalActive: 0, visibleActive: 0, hiddenDuplicates: 0, companies: 0, remote: 0, newDay: 0, newWeek: 0, newMonth: 0, withSalary: 0, sitemapBounds: [], refreshedAt: new Date().toISOString() };
   const companyCounts = new Map();  // lower -> { name, count }
   const remoteCompanies = new Map();
   const skillCounts = new Map();    // lower -> { name, count }
@@ -152,6 +159,9 @@ export async function refreshSiteCache(env) {
   const catCounts = Object.fromEntries(catKeys.map(k => [k, 0]));
   const salaryAgg = Object.fromEntries(catKeys.map(k => [k, { mins: [], maxs: [] }]));
 
+  // PASS 1 — read every active job once (keyset pagination: each page costs only its own rows).
+  // Sitemap chunk bounds are taken here, over ALL active jobs, because the sitemap queries them by id.
+  const allRows = [];
   let lastId = Number.MAX_SAFE_INTEGER;
   let position = 0;
   for (let page = 0; page < SCAN_MAX_PAGES; page++) {
@@ -164,53 +174,68 @@ export async function refreshSiteCache(env) {
       if (position % JOBS_PER_SITEMAP === 0) stats.sitemapBounds.push(j.id);
       position++;
       stats.totalActive++;
-      if (j.remote_type === 'fully_remote') stats.remote++;
-      const created = String(j.created_at || '');
-      if (created >= t1) stats.newDay++;
-      if (created >= t7) stats.newWeek++;
-      if (created >= t30) stats.newMonth++;
-      const co = String(j.company || '').trim();
-      if (co) {
-        const lk = co.toLowerCase();
-        const e = companyCounts.get(lk) || { name: co, count: 0 }; e.count++; companyCounts.set(lk, e);
-        if (j.remote_type === 'fully_remote') { const r = remoteCompanies.get(co) || 0; remoteCompanies.set(co, r + 1); }
-      }
-      if (j.location) {
-        locationCounts.set(j.location, (locationCounts.get(j.location) || 0) + 1);
-        let country = countryOfLocation.get(j.location);
-        if (country === undefined) { country = extractCountry(j.location); countryOfLocation.set(j.location, country); }
-        if (country) {
-          const entry = countryCounts.get(country.name) || { name: country.name, iso: country.iso, count: 0 };
-          entry.count++;
-          countryCounts.set(country.name, entry);
-          const ids = countryJobIds.get(country.name);
-          if (ids) { if (ids.length < COUNTRY_ID_CAP) ids.push(j.id); }
-          else countryJobIds.set(country.name, [j.id]);
-        }
-      }
-      if (j.skills && j.skills !== '[]') {
-        try {
-          for (const skillName of JSON.parse(j.skills)) {
-            const name = String(skillName || '').trim(); if (!name) continue;
-            const e = skillCounts.get(name) || { name, count: 0 }; e.count++; skillCounts.set(name, e);
-            const ids = skillJobIds.get(name);
-            if (ids) { if (ids.length < SKILL_ID_CAP) ids.push(j.id); }
-            else skillJobIds.set(name, [j.id]);
-          }
-        } catch (e) { /* malformed skills JSON */ }
-      }
-      const title = String(j.title || '').toLowerCase();
-      const range = parseSalaryRange(j.salary);
-      if (range) stats.withSalary++;
-      for (const k of catKeys) {
-        if (title.includes(k)) {
-          catCounts[k]++;
-          if (range) { salaryAgg[k].mins.push(range.min); salaryAgg[k].maxs.push(range.max); }
-        }
-      }
+      allRows.push(j);
     }
     if (rows.length < SCAN_PAGE) break;
     lastId = rows[rows.length - 1].id;
+  }
+
+  // Location variants ("same role, one posting per state"): the non-primary members are hidden from
+  // every public aggregate below. Wrapped so a failure here can never block the refresh itself.
+  let dupGroups = [];
+  try { dupGroups = computeDuplicateGroups(allRows); } catch (e) { dupGroups = []; }
+  const hiddenIds = new Set();
+  for (const group of dupGroups) for (let i = 1; i < group.length; i++) hiddenIds.add(group[i]);
+  stats.hiddenDuplicates = hiddenIds.size;
+  stats.visibleActive = stats.totalActive - hiddenIds.size;
+
+  // PASS 2 — every aggregate, over the VISIBLE jobs only (still newest first).
+  for (const j of allRows) {
+    if (hiddenIds.has(j.id)) continue;
+    if (j.remote_type === 'fully_remote') stats.remote++;
+    const created = String(j.created_at || '');
+    if (created >= t1) stats.newDay++;
+    if (created >= t7) stats.newWeek++;
+    if (created >= t30) stats.newMonth++;
+    const co = String(j.company || '').trim();
+    if (co) {
+      const lk = co.toLowerCase();
+      const e = companyCounts.get(lk) || { name: co, count: 0 }; e.count++; companyCounts.set(lk, e);
+      if (j.remote_type === 'fully_remote') { const r = remoteCompanies.get(co) || 0; remoteCompanies.set(co, r + 1); }
+    }
+    if (j.location) {
+      locationCounts.set(j.location, (locationCounts.get(j.location) || 0) + 1);
+      let country = countryOfLocation.get(j.location);
+      if (country === undefined) { country = extractCountry(j.location); countryOfLocation.set(j.location, country); }
+      if (country) {
+        const entry = countryCounts.get(country.name) || { name: country.name, iso: country.iso, count: 0 };
+        entry.count++;
+        countryCounts.set(country.name, entry);
+        const ids = countryJobIds.get(country.name);
+        if (ids) { if (ids.length < COUNTRY_ID_CAP) ids.push(j.id); }
+        else countryJobIds.set(country.name, [j.id]);
+      }
+    }
+    if (j.skills && j.skills !== '[]') {
+      try {
+        for (const skillName of JSON.parse(j.skills)) {
+          const name = String(skillName || '').trim(); if (!name) continue;
+          const e = skillCounts.get(name) || { name, count: 0 }; e.count++; skillCounts.set(name, e);
+          const ids = skillJobIds.get(name);
+          if (ids) { if (ids.length < SKILL_ID_CAP) ids.push(j.id); }
+          else skillJobIds.set(name, [j.id]);
+        }
+      } catch (e) { /* malformed skills JSON */ }
+    }
+    const title = String(j.title || '').toLowerCase();
+    const range = parseSalaryRange(j.salary);
+    if (range) stats.withSalary++;
+    for (const k of catKeys) {
+      if (title.includes(k)) {
+        catCounts[k]++;
+        if (range) { salaryAgg[k].mins.push(range.min); salaryAgg[k].maxs.push(range.max); }
+      }
+    }
   }
   stats.companies = companyCounts.size;
 
@@ -283,6 +308,8 @@ export async function refreshSiteCache(env) {
     // Exact job counts per real country, and the newest job ids for each (country pages).
     ['dir:countries', top(countryCounts, 400).map(c => ({ name: c.name, iso: c.iso, count: c.count }))],
     ['dir:country_jobs', Object.fromEntries(countryJobIds.entries())],
+    // Location variants: [[primaryId, ...variantIds], ...] — see lib/jobs/duplicates.js.
+    ['dir:dup_groups', dupGroups],
     ['dir:remote_companies', [...remoteCompanies.entries()].sort((a, b) => b[1] - a[1]).slice(0, 24).map(([company, c]) => ({ company, c }))],
     ['salary:bands', bands],
     ['cat:counts', catCounts],
@@ -292,5 +319,5 @@ export async function refreshSiteCache(env) {
     ['admin:source_types', sourceTypeRows || []],
   ]);
   clearSiteCacheMemo();
-  return { totalActive: stats.totalActive, companies: stats.companies, skills: skillCounts.size, locations: locations.length, countries: countryCounts.size };
+  return { totalActive: stats.totalActive, visibleActive: stats.visibleActive, hiddenDuplicates: stats.hiddenDuplicates, companies: stats.companies, skills: skillCounts.size, locations: locations.length, countries: countryCounts.size };
 }
