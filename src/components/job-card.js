@@ -6,6 +6,7 @@
 import { CATEGORY_META, CATEGORY_ORDER, JOB_TYPE_META } from '../config/constants.js';
 import { escapeHtml } from '../lib/directory/entities.js';
 import { formatLocationDisplay } from '../lib/directory/country-data.js';
+import { compactLocationLabel } from '../lib/jobs/location-label.js';
 import { iconSparkle, iconFlame, iconPin, iconMapPin, iconBadgeCheck, iconClock, iconGlobe, iconBuilding, iconBookmark } from '../assets/icons.js';
 import { DEFAULT_CARD_STYLES, buildCardStyleAttr, buildBadgeStyleAttr, jobTypeIconHtml } from '../lib/jobs/job-card-styles.js';
 import { logoProxyPath } from '../lib/companies/logo-proxy.js';
@@ -54,11 +55,20 @@ export function logoImgHtml(company, size = '64px', cls = 'job-logo', overrideUr
 // Every job location on the site is rendered through here, and through
 // formatLocationDisplay() (lib/directory/country-data.js), so "Austin, TX", "austin, tx, us" and
 // "Austin, TX, USA" all read "Austin, TX, United States" — one consistent, professional label.
+//
+// Compact (cards): the long trailing country is abbreviated ("Massachusetts, US") and the label may
+// wrap instead of being clipped — the old fixed 180px cap cut it to "Massachusetts, United Stat".
+// When the job is the primary of a group of location variants (lib/jobs/duplicates.js) the row
+// carries `also_locations` and the label ends with "+N more".
 export function jobLocationHtml(jobOrLocation, { compact = false, className = '' } = {}) {
-  const location = typeof jobOrLocation === 'object' ? jobOrLocation?.location : jobOrLocation;
-  const value = formatLocationDisplay(location);
+  const isObject = Boolean(jobOrLocation) && typeof jobOrLocation === 'object';
+  const location = isObject ? jobOrLocation.location : jobOrLocation;
+  let value = formatLocationDisplay(location);
   if (!value) return '';
-  const compactStyle = compact ? ' style="font-size:12.5px;color:var(--ink3);max-width:180px;overflow:hidden;text-overflow:ellipsis"' : '';
+  if (compact) value = compactLocationLabel(value);
+  const extra = isObject ? Number(jobOrLocation.also_locations) || 0 : 0;
+  if (extra > 0) value += ` +${extra} more`;
+  const compactStyle = compact ? ' style="font-size:12.5px;color:var(--ink3);max-width:100%;overflow-wrap:anywhere"' : '';
   return `<span class="job-location job-location-v2${compact ? ' job-location-compact' : ''}${className ? ` ${escapeHtml(className)}` : ''}" title="Job location"${compactStyle}>${iconMapPin({ size: compact ? 10 : 11 })} ${escapeHtml(value)}</span>`;
 }
 
@@ -293,4 +303,4 @@ export function jobCardSSR(job, idx, categoryMap = CATEGORY_META, categoryOrder 
 
 // ════════════════════════════════════════════════════════════════════════
 // MAIN SPA (Remote.io-inspired: navy hero, pastel job cards, SSR)
-// ════════════════════════════════════════════════════════════════════════
+// ════════════════════════════════════════════════════════════════

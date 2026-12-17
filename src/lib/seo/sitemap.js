@@ -23,6 +23,7 @@ import { getSiteStats } from '../platform/site-cache.js';
 import { cappedCount } from '../platform/job-window.js';
 import { listCompanies, listSkills, listCountries, MIN_JOBS_FOR_INDEXING } from '../directory/entities.js';
 import { isKnownCountry } from '../directory/country-flags.js';
+import { hiddenJobIds } from '../jobs/duplicates.js';
 import { getPages } from '../content/pages-cms.js';
 import { getPosts } from '../content/blog-cms.js';
 import { listPublicCompanies } from '../companies/companies.js';
@@ -137,7 +138,12 @@ export async function buildJobsSitemapXml(env, base, page) {
     const { results } = bound
       ? await env.DB.prepare(`SELECT id, created_at FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL} AND id <= ? ORDER BY id DESC LIMIT ?`).bind(bound, JOBS_PER_SITEMAP).all()
       : await env.DB.prepare(`SELECT id, created_at FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(JOBS_PER_SITEMAP, offset).all();
+    // Location variants ("same role, one posting per state") are not submitted: only the primary of
+    // each group is, which is the one page that stays indexable (see lib/jobs/duplicates.js).
+    // Filtering here, not in SQL, keeps the id-range chunking above exact.
+    const hidden = await hiddenJobIds(env);
     for (const j of results || []) {
+      if (hidden.has(j.id)) continue;
       urls.push(urlTag(`${base}/job/${j.id}`, {
         changefreq: 'weekly', priority: '0.6',
         lastmod: dbDateYmd(j.created_at),
