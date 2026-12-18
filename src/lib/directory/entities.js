@@ -11,6 +11,10 @@
 // filter, the sitemap, the flags and the JSON-LD can never disagree. Text that
 // names no country ("Hybrid", "Remote", "EMEA") is simply not a country and is
 // left out of the countries directory.
+//
+// LOCATION VARIANTS: the non-primary copies of "same role, one posting per state" are kept out of every
+// list built here (lib/jobs/duplicates.js) — by SQL exclusion where the query is live, by filtering the
+// id-list where it is precomputed.
 // ════════════════════════════════════════════════════════════════
 
 import { readSiteCache } from '../platform/site-cache.js';
@@ -18,6 +22,7 @@ import { windowedJobs } from '../platform/job-window.js';
 import { JOB_MANUAL_PIN_SORT_SQL, PUBLIC_JOB_STATUS_SQL, PUBLIC_JOB_STATUS_NOINDEX_SQL, JOB_LISTING_COLUMNS } from '../../config/constants.js';
 import { getOverrides, applyDirectoryOverrides } from './directory-overrides.js';
 import { extractCountry, matchSegment, lookupCountry, countryLocationSql } from './country-data.js';
+import { hiddenJobIds, dupExclusionSql } from '../jobs/duplicates.js';
 
 // ════════════════════════════════════════════════════════════════
 // THIN-CONTENT THRESHOLD — a directory detail page (company/skill/
@@ -144,8 +149,9 @@ export async function findCompanyBySlug(env, slug) {
 
 export async function jobsByCompany(env, companyName, { limit = 100 } = {}) {
   try {
+    const excl = await dupExclusionSql(env);
     const { results } = await env.DB.prepare(
-      `SELECT ${JOB_LISTING_COLUMNS} FROM jobs WHERE company = ? AND ${PUBLIC_JOB_STATUS_NOINDEX_SQL} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ?`
+      `SELECT ${JOB_LISTING_COLUMNS} FROM jobs WHERE company = ? AND ${PUBLIC_JOB_STATUS_NOINDEX_SQL}${excl} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ?`
     ).bind(companyName, limit).all();
     return results || [];
   } catch (e) { return []; }
@@ -243,8 +249,9 @@ async function cachedCountryJobIds(env, names) {
   try {
     const byCountry = await readSiteCache(env, 'dir:country_jobs');
     if (!byCountry || typeof byCountry !== 'object') return null;
+    const hidden = await hiddenJobIds(env);
     const ids = [...new Set(names.flatMap(n => (Array.isArray(byCountry[n]) ? byCountry[n] : [])))]
-      .map(Number).filter(Number.isInteger).sort((a, b) => b - a);
+      .map(Number).filter(id => Number.isInteger(id) && !hidden.has(id)).sort((a, b) => b - a);
     return ids.length ? ids : null;
   } catch (e) { return null; }
 }
@@ -273,8 +280,9 @@ export async function jobsByRegion(env, regionNames, { limit = 100, offset = 0 }
     }
   } catch (e) { /* fall through to the live query */ }
   try {
+    const excl = await dupExclusionSql(env);
     const { results } = await env.DB.prepare(
-      `SELECT ${JOB_LISTING_COLUMNS} FROM ${windowedJobs()} WHERE (${countryLocationSql(names)}) ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ? OFFSET ?`
+      `SELECT ${JOB_LISTING_COLUMNS} FROM ${windowedJobs()} WHERE (${countryLocationSql(names)})${excl} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ? OFFSET ?`
     ).bind(limit, offset).all();
     return results || [];
   } catch (e) { return []; }
@@ -300,7 +308,8 @@ export async function countJobsByRegion(env, regionNames) {
       }
       if (sum) return sum;
     }
-    const { results } = await env.DB.prepare(`SELECT COUNT(*) AS c FROM ${windowedJobs()} WHERE (${countryLocationSql(names)})`).all();
+    const excl = await dupExclusionSql(env);
+    const { results } = await env.DB.prepare(`SELECT COUNT(*) AS c FROM ${windowedJobs()} WHERE (${countryLocationSql(names)})${excl}`).all();
     return Number(results?.[0]?.c || 0);
   } catch (e) { return 0; }
 }
@@ -334,8 +343,9 @@ export async function jobsByCity(env, cityNames, { limit = 100 } = {}) {
   try {
     const conditions = names.map(() => '(location = ? OR location LIKE ?)').join(' OR ');
     const binds = names.flatMap(n => [n, `${n},%`]);
+    const excl = await dupExclusionSql(env);
     const { results } = await env.DB.prepare(
-      `SELECT ${JOB_LISTING_COLUMNS} FROM ${windowedJobs()} WHERE (${conditions}) ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ?`
+      `SELECT ${JOB_LISTING_COLUMNS} FROM ${windowedJobs()} WHERE (${conditions})${excl} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT ?`
     ).bind(...binds, limit).all();
     return results || [];
   } catch (e) { return []; }
@@ -391,7 +401,8 @@ export async function jobsBySkill(env, skillNames, { limit = 100, offset = 0 } =
   try {
     const cachedIdsByName = await readSiteCache(env, 'dir:skill_jobs');
     if (cachedIdsByName) {
-      const ids = [...new Set(names.flatMap((n) => cachedIdsByName[n] || []))].sort((a, b) => b - a);
+      const hidden = await hiddenJobIds(env);
+      const ids = [...new Set(names.flatMap((n) => cachedIdsByName[n] || []))].filter(id => !hidden.has(id)).sort((a, b) => b - a);
       if (ids.length) {
         // D1 rejects a query with more than 100 bound parameters; a normal page
         // (limit=20-30) never gets close, but an admin-configurable "jobs per
@@ -413,9 +424,10 @@ export async function jobsBySkill(env, skillNames, { limit = 100, offset = 0 } =
   } catch (e) { /* fall through to the live query */ }
   try {
     const placeholders = names.map(() => '?').join(',');
+    const excl = await dupExclusionSql(env);
     const { results } = await env.DB.prepare(
       `SELECT ${JOB_LISTING_COLUMNS.split(',').map(column => `jobs.${column}`).join(',')} FROM ${windowedJobs()}, json_each(jobs.skills)
-       WHERE json_each.value IN (${placeholders}) ORDER BY ${JOB_MANUAL_PIN_SORT_SQL.replace(/\bid\b/g, 'jobs.id')} LIMIT ? OFFSET ?` ).bind(...names, limit, offset).all();
+       WHERE json_each.value IN (${placeholders})${excl} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL.replace(/\bid\b/g, 'jobs.id')} LIMIT ? OFFSET ?` ).bind(...names, limit, offset).all();
     return results || [];
   } catch (e) {
     return [];
