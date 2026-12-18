@@ -31,6 +31,7 @@ import { categoryIconSvg } from '../lib/content/category-icons.js';
 import { getVerifiedCompanyNameSet, listPublicCompanies } from '../lib/companies/companies.js';
 import { getLogoOverrides, attachCompanyLogos } from '../lib/companies/company-logos.js';
 import { hydrateHotPay, HOT_PAY_LABEL } from '../lib/jobs/hot-pay.js';
+import { dupExclusionSql, duplicateExtraCounts, withDuplicateLocationHint } from '../lib/jobs/duplicates.js';
 import { getPosts } from '../lib/content/blog-cms.js';
 import { iconSparkle, iconFlame, iconPin, iconMapPin, iconBookmark, iconLink, iconBadgeCheck, iconClock, iconGlobe, iconBuilding, iconSearch, iconCheck, iconInfo, iconAlertTriangle, iconChevronDown, iconSliders, iconX, iconBell, iconFileText, iconPlus, iconBriefcase, iconArrowRight, iconTierStar, iconTierCrown, iconTierRocket, iconInbox } from '../assets/icons.js';
 
@@ -125,9 +126,13 @@ export async function renderMainHTML(env, base, user = null) {
   // edge-cached). Now each step has its own fallback and the page is marked
   // `degraded` so it is never cached and the browser re-fetches the list.
   let initialJobs = [], initialTotal = 0, totalJobsCount = 0, companiesCount = 0, jobsDegraded = false;
+  // Location variants ("same role, one posting per state") are listed once — the primary stands for the
+  // group and reads "+N more" (lib/jobs/duplicates.js). Empty string until the first cache refresh.
+  let dupSql = '';
+  try { dupSql = await dupExclusionSql(env); } catch (e) { dupSql = ''; }
   const listingQueries = [
-    `SELECT ${JOB_LISTING_COLUMNS} FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT 20`,
-    `SELECT id,title,company,location,url,salary,remote_type,skills,seniority,employment_type,created_at,featured FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL} ORDER BY featured DESC, id DESC LIMIT 20`,
+    `SELECT ${JOB_LISTING_COLUMNS} FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL}${dupSql} ORDER BY ${JOB_MANUAL_PIN_SORT_SQL} LIMIT 20`,
+    `SELECT id,title,company,location,url,salary,remote_type,skills,seniority,employment_type,created_at,featured FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL}${dupSql} ORDER BY featured DESC, id DESC LIMIT 20`,
     `SELECT id,title,company,location,url,salary,remote_type,skills,seniority,employment_type,created_at FROM jobs ORDER BY id DESC LIMIT 20`,
   ];
   let jobRows = [];
@@ -143,13 +148,15 @@ export async function renderMainHTML(env, base, user = null) {
   }
   try { jobRows = await attachCompanyLogos(env, jobRows); } catch (e) { jobsDegraded = true; }
   try { jobRows = await hydrateHotPay(env, jobRows, settings); } catch (e) { jobsDegraded = true; }
+  try { jobRows = withDuplicateLocationHint(jobRows, await duplicateExtraCounts(env)); } catch (e) { /* hint is cosmetic */ }
   initialJobs = jobRows;
   // ROW-READ BUDGET: totals come from the precomputed stats row, never from a
   // live COUNT/COUNT(DISTINCT) over every job (that was ~40,000 rows per render).
   try {
     const stats = await getSiteStats(env);
     if (stats) {
-      initialTotal = Number(stats.totalActive || 0);
+      // visibleActive excludes the hidden location variants; totalActive (older stats rows) is the fallback.
+      initialTotal = Number(stats.visibleActive || stats.totalActive || 0);
       companiesCount = Number(stats.companies || 0);
     } else {
       // No stats yet (first run after a deploy): bounded, capped fallback.
@@ -217,7 +224,7 @@ export async function renderMainHTML(env, base, user = null) {
   const siteDescription = settings.site_description || `${settings.site_name} is a curated remote job board with ${totalJobsCount ? totalJobsCount.toLocaleString() + '+' : ''} verified positions in development, design, marketing, data and more. Updated every few hours.`;
   const robotsDirective = settings.seo_indexing_enabled === '0' ? 'noindex, nofollow' : 'index, follow';
 
-  // ── Homepage Sections (Admin Dashboard V2, Phase 4) ─────────────────
+  // ── Homepage Sections (Admin Dashboard V2, Phase 4) ────────────────────
   // Each section is built as a standalone HTML string here, then
   // assembled below in whatever order/subset `enabledSections` says.
   // `hero` and `job_listing` are `required: true` in
@@ -265,7 +272,7 @@ export async function renderMainHTML(env, base, user = null) {
           <label class="filter-field"><span>Min salary (USD/yr)</span><input type="number" id="fSalaryMin" placeholder="e.g. 80000" min="0" step="5000" oninput="debounceFilterChange()"></label>
           <label class="filter-field"><span>Max salary (USD/yr)</span><input type="number" id="fSalaryMax" placeholder="e.g. 150000" min="0" step="5000" oninput="debounceFilterChange()"></label>
           <label class="filter-field"><span>Salary tier</span><select id="fSalaryTier" onchange="onFilterChange()"><option value="">Any tier</option><option value="HIGH">HIGH</option><option value="GOOD">GOOD</option><option value="STANDARD">STANDARD</option></select></label>
-          <label class="filter-field"><span>Posted within</span><select id="fDays" onchange="onFilterChange()"><option value="">Any time</option><option value="1">Last 24 hours</option><option value="3">Last 3 days</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</select></label>
+          <label class="filter-field"><span>Posted within</span><select id="fDays" onchange="onFilterChange()"><option value="">Any time</option><option value="1">Last 24 hours</option><option value="3">Last 3 days</option><option value="7">Last 7 days</option><option value="14">Last 14 days</option><option value="30">Last 30 days</option></select></label>
           <label class="filter-field"><span>Source</span><select id="fSourceType" onchange="onFilterChange()"><option value="">Any</option><option value="employer">Direct from employer</option><option value="provider">Aggregated</option></select></label>
           <label class="filter-field"><span>Sort by</span><select id="fSort" onchange="onFilterChange()"><option value="relevance">Relevance</option><option value="newest">Newest</option><option value="updated">Recently updated</option><option value="salary">Highest salary</option><option value="oldest">Oldest</option></select></label>
         </div></div></div>
