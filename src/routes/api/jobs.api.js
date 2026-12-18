@@ -9,6 +9,8 @@ import { keywordCondition, normalizeSearchTerm } from '../../lib/platform/search
 import { PUBLIC_JOB_STATUS_SQL, JOB_LISTING_COLUMNS, JOB_SORT_OPTIONS } from '../../config/constants.js';
 import { resolveRawNames } from '../../lib/directory/directory-overrides.js';
 import { countryLocationSql, formatLocationDisplay } from '../../lib/directory/country-data.js';
+import { dupExclusionSql, duplicateExtraCounts } from '../../lib/jobs/duplicates.js';
+import { compactLocationLabel } from '../../lib/jobs/location-label.js';
 import { getSettings } from '../../lib/platform/settings.js';
 import { getVerifiedCompanyNameSet } from '../../lib/companies/companies.js';
 import { attachCompanyLogos } from '../../lib/companies/company-logos.js';
@@ -124,7 +126,11 @@ export async function handleJobsApi(url, request, env, ctx) {
     // Company filter — exact match on the jobs.company column, same value
     // shape produced by listCompanies() (lib/directory/entities.js).
     const company = queryValue("company", 160);
-    const conditions = [PUBLIC_JOB_STATUS_SQL], params = [];
+    // Location variants ("same role, one posting per state") are listed once: the non-primary
+    // copies are excluded here. It is part of the FIRST condition so the "unfiltered" /
+    // "company only" fast paths below (which count conditions) keep working unchanged.
+    const dupSql = await dupExclusionSql(env);
+    const conditions = [PUBLIC_JOB_STATUS_SQL + dupSql], params = [];
     if (category) { conditions.push("LOWER(title) LIKE ?"); params.push(`%${category}%`); }
     if (search) {
       // Keyword Search (plan §2/§4) — searches every field a candidate
@@ -226,15 +232,21 @@ export async function handleJobsApi(url, request, env, ctx) {
       results = results.map(({ jf_total, ...row }) => row);
     } else if (unfiltered) {
       const st = await getSiteStats(env);
-      cr = [{ total: st ? Math.min(Number(st.totalActive || 0), 2000) : await cappedCount(env, 'jobs', PUBLIC_JOB_STATUS_SQL, [], 2000) }];
+      cr = [{ total: st ? Math.min(Number(st.visibleActive ?? st.totalActive ?? 0), 2000) : await cappedCount(env, 'jobs', conditions[0], [], 2000) }];
     } else {
       cr = [{ total: await cappedCount(env, 'jobs', conditions.join(' AND '), params, 2000) }];
     }
     const hydratedJobs = await attachCompanyLogos(env, results || []);
     const hotJobs = await hydrateHotPay(env, hydratedJobs, settings);
-    // `location` is returned already formatted ("Austin, TX" -> "Austin, TX, United States"):
-    // the cards the browser draws from this JSON then match the server-rendered ones exactly.
-    const jobsWithVerified = hotJobs.map(j => ({ ...j, location: formatLocationDisplay(j.location), is_verified: verifiedCompanySet.has((j.company || '').toLowerCase()) }));
+    // `location` is returned already formatted ("Austin, TX" -> "Austin, TX, US") and, for the primary
+    // of a group of location variants, with "+N more": the cards the browser draws from this JSON then
+    // match the server-rendered ones.
+    const extraCounts = await duplicateExtraCounts(env);
+    const jobsWithVerified = hotJobs.map(j => {
+      const label = compactLocationLabel(formatLocationDisplay(j.location));
+      const more = label ? extraCounts.get(j.id) : 0;
+      return { ...j, location: more ? `${label} +${more} more` : label, is_verified: verifiedCompanySet.has((j.company || '').toLowerCase()) };
+    });
     const totalCount = cr[0]?.total || 0;
     // Derive search/filter analytics from the same server-side query that
     // produced `totalCount`. The browser must not be trusted to report its

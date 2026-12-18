@@ -126,6 +126,9 @@ export async function buildStaticSitemapXml(env, base, { categoryOrder = [] } = 
 
 // ── /sitemap-jobs-:n.xml — one page of job URLs, newest-first ──────
 // page is 1-indexed to match the URLs the index builder generates above.
+// Location variants of one role ("... - Maine", "... - Maryland") are left out except for their
+// primary: submitting fifty near-identical pages is a quality signal against the whole sitemap, and
+// those pages are noindex (see routes/pages.router.js).
 export async function buildJobsSitemapXml(env, base, page) {
   const offset = Math.max(0, (page - 1)) * JOBS_PER_SITEMAP;
   const urls = [];
@@ -138,9 +141,6 @@ export async function buildJobsSitemapXml(env, base, page) {
     const { results } = bound
       ? await env.DB.prepare(`SELECT id, created_at FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL} AND id <= ? ORDER BY id DESC LIMIT ?`).bind(bound, JOBS_PER_SITEMAP).all()
       : await env.DB.prepare(`SELECT id, created_at FROM jobs WHERE ${PUBLIC_JOB_STATUS_SQL} ORDER BY id DESC LIMIT ? OFFSET ?`).bind(JOBS_PER_SITEMAP, offset).all();
-    // Location variants ("same role, one posting per state") are not submitted: only the primary of
-    // each group is, which is the one page that stays indexable (see lib/jobs/duplicates.js).
-    // Filtering here, not in SQL, keeps the id-range chunking above exact.
     const hidden = await hiddenJobIds(env);
     for (const j of results || []) {
       if (hidden.has(j.id)) continue;
